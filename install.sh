@@ -11,10 +11,16 @@ fi
 mkdir -p "$BIN_DIR"
 
 echo "Compiling macdrop-rx..."
-swiftc -O macdrop-rx.swift -o "$BIN_DIR/macdrop-rx"
+swiftc -O macdrop-rx.swift \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-rx.plist \
+  -o "$BIN_DIR/macdrop-rx"
+codesign --force --sign - "$BIN_DIR/macdrop-rx"
 
 echo "Compiling macdrop-tx..."
-swiftc -O macdrop-tx.swift -o "$BIN_DIR/macdrop-tx"
+swiftc -O macdrop-tx.swift \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-tx.plist \
+  -o "$BIN_DIR/macdrop-tx"
+codesign --force --sign - "$BIN_DIR/macdrop-tx"
 
 chmod 755 "$BIN_DIR/macdrop-rx" "$BIN_DIR/macdrop-tx"
 

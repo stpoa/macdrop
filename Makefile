@@ -8,8 +8,10 @@ all: build
 
 build:
 	@mkdir -p bin
-	$(SWIFTC) $(SWIFT_FLAGS) macdrop-rx.swift -o bin/macdrop-rx
-	$(SWIFTC) $(SWIFT_FLAGS) macdrop-tx.swift -o bin/macdrop-tx
+	$(SWIFTC) $(SWIFT_FLAGS) macdrop-rx.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-rx.plist -o bin/macdrop-rx
+	$(SWIFTC) $(SWIFT_FLAGS) macdrop-tx.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-tx.plist -o bin/macdrop-tx
+	codesign --force --sign - bin/macdrop-rx
+	codesign --force --sign - bin/macdrop-tx
 
 install: build
 	@mkdir -p "$(PREFIX)"

@@ -71,11 +71,34 @@ func parseArgs() -> RxConfig {
     return cfg
 }
 
-final class Receiver: NSObject, CBPeripheralManagerDelegate {
+func stateLabel(_ state: CBManagerState) -> String {
+    switch state {
+    case .unknown: return "unknown"
+    case .resetting: return "resetting"
+    case .unsupported: return "unsupported"
+    case .unauthorized: return "unauthorized"
+    case .poweredOff: return "poweredOff"
+    case .poweredOn: return "poweredOn"
+    @unknown default: return "unknown(\(state.rawValue))"
+    }
+}
+
+func authLabel(_ auth: CBManagerAuthorization) -> String {
+    switch auth {
+    case .notDetermined: return "notDetermined"
+    case .restricted: return "restricted"
+    case .denied: return "denied"
+    case .allowedAlways: return "allowedAlways"
+    @unknown default: return "unknown(\(auth.rawValue))"
+    }
+}
+
+final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable {
     private let config: RxConfig
     private var pm: CBPeripheralManager!
     private var buffer = Data()
     private var mode = "TXT"
+    private var ready = false
     private let timeFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
@@ -85,7 +108,13 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
     init(config: RxConfig) {
         self.config = config
         super.init()
+        log("Starting MacDrop receiver (Bluetooth auth: \(authLabel(CBManager.authorization)))...")
         self.pm = CBPeripheralManager(delegate: self, queue: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, !self.ready else { return }
+            self.log("Still waiting for Bluetooth peripheral (state: \(stateLabel(self.pm.state)), auth: \(authLabel(CBManager.authorization))).")
+            self.log("If this does not start, enable Bluetooth access for your Terminal app in System Settings -> Privacy & Security -> Bluetooth.")
+        }
     }
 
     private func log(_ msg: String) {
@@ -101,6 +130,7 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        debug("Bluetooth peripheral state: \(stateLabel(peripheral.state)) (auth: \(authLabel(CBManager.authorization)))")
         switch peripheral.state {
         case .poweredOn:
             let dataChar = CBMutableCharacteristic(
@@ -151,6 +181,7 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
             fputs("Failed to start BLE advertising: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+        ready = true
         log("Listening on BLE as \"\(config.localName)\" (text + screenshots)...")
     }
 
