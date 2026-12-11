@@ -129,8 +129,8 @@ Set up global keyboard shortcuts on your sending Mac using the built-in **Shortc
 | `-f, --file <path>` | Send an image or UTF-8 text file | |
 | `-, --stdin` | Read payload from stdin | |
 | `--name <name>` | Connect only to a receiver advertising this BLE name | any `MacDrop` service |
-| `--max-width <px>` | Max image dimension in pixels | `1280` |
-| `--quality <1-100>` | JPEG quality for images | `70` |
+| `--max-width <px>` | Max image dimension in pixels | `2048` |
+| `--quality <1-100>` | JPEG quality for images | `90` |
 | `--raw` | Send image without resizing or JPEG re-encoding | `false` |
 | `--chunk-size <bytes>` | Max BLE chunk size in bytes | `512` |
 | `--fast` | Use paced `writeWithoutResponse` instead of acknowledged writes | `false` |

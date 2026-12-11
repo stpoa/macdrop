@@ -20,8 +20,8 @@ enum InputSource {
 struct TxConfig {
     var source: InputSource = .clipboard
     var targetName: String? = nil
-    var maxWidth: Int = 1280
-    var quality: Int = 70
+    var maxWidth: Int = 2048
+    var quality: Int = 90
     var rawImage: Bool = false
     var timeoutSeconds: TimeInterval = 15
     var chunkSize: Int = 512
@@ -48,8 +48,8 @@ func printUsage() {
 
     Options:
       --name <name>          Connect only to receiver advertising this BLE name
-      --max-width <px>       Max image dimension in pixels (default: 1280)
-      --quality <1-100>      JPEG quality for images (default: 70)
+      --max-width <px>       Max image dimension in pixels (default: 2048)
+      --quality <1-100>      JPEG quality for images (default: 90)
       --raw                  Send image file/clipboard data without resizing or re-encoding
       --chunk-size <bytes>   Max BLE chunk size in bytes (default: 512)
       --fast                 Use paced writeWithoutResponse instead of acknowledged writes
