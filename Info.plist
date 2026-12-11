@@ -3,12 +3,14 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>com.macdrop.tx</string>
+    <string>com.macdrop.cli</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>macdrop-tx</string>
+    <string>macdrop</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>MacDrop uses Bluetooth Low Energy to send clipboard text and screenshots to your other Mac.</string>
+    <string>MacDrop uses Bluetooth Low Energy to transfer clipboard text and screenshots between your Macs.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>MacDrop advertises a BLE service to receive clipboard text and screenshots from your other Mac.</string>
 </dict>
 </plist>

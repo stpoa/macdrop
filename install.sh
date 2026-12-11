@@ -10,24 +10,21 @@ fi
 
 mkdir -p "$BIN_DIR"
 
-echo "Compiling macdrop-rx..."
-swiftc -O macdrop-rx.swift \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-rx.plist \
-  -o "$BIN_DIR/macdrop-rx"
-codesign --force --sign - "$BIN_DIR/macdrop-rx"
+echo "Compiling macdrop..."
+swiftc -O macdrop.swift \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist \
+  -o "$BIN_DIR/macdrop"
+codesign --force --sign - "$BIN_DIR/macdrop"
+chmod 755 "$BIN_DIR/macdrop"
 
-echo "Compiling macdrop-tx..."
-swiftc -O macdrop-tx.swift \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-tx.plist \
-  -o "$BIN_DIR/macdrop-tx"
-codesign --force --sign - "$BIN_DIR/macdrop-tx"
-
-chmod 755 "$BIN_DIR/macdrop-rx" "$BIN_DIR/macdrop-tx"
+ln -sf macdrop "$BIN_DIR/macdrop-rx"
+ln -sf macdrop "$BIN_DIR/macdrop-tx"
 
 echo
 echo "Installed:"
-echo "  $BIN_DIR/macdrop-rx"
-echo "  $BIN_DIR/macdrop-tx"
+echo "  $BIN_DIR/macdrop"
+echo "  $BIN_DIR/macdrop-rx -> macdrop"
+echo "  $BIN_DIR/macdrop-tx -> macdrop"
 
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -39,7 +36,11 @@ case ":$PATH:" in
 esac
 
 echo
-echo "Quick start:"
-echo "  Receiver Mac: $BIN_DIR/macdrop-rx"
-echo "  Sender Mac:   $BIN_DIR/macdrop-tx       # send clipboard text"
-echo "                $BIN_DIR/macdrop-tx -s    # interactive screenshot -> remote clipboard"
+echo "Quick start (2-way mode):"
+echo "  Run on BOTH Macs: $BIN_DIR/macdrop"
+echo "    - Automatically receives text/images from the other Mac"
+echo "    - Press [Enter] in the terminal to send your clipboard back"
+echo
+echo "One-shot send (for Shortcuts):"
+echo "  $BIN_DIR/macdrop send       # send clipboard text or image"
+echo "  $BIN_DIR/macdrop send -s    # interactive screenshot -> remote clipboard"

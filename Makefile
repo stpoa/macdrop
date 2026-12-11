@@ -8,19 +8,20 @@ all: build
 
 build:
 	@mkdir -p bin
-	$(SWIFTC) $(SWIFT_FLAGS) macdrop-rx.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-rx.plist -o bin/macdrop-rx
-	$(SWIFTC) $(SWIFT_FLAGS) macdrop-tx.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info-tx.plist -o bin/macdrop-tx
-	codesign --force --sign - bin/macdrop-rx
-	codesign --force --sign - bin/macdrop-tx
+	$(SWIFTC) $(SWIFT_FLAGS) macdrop.swift \
+		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist \
+		-o bin/macdrop
+	codesign --force --sign - bin/macdrop
 
 install: build
 	@mkdir -p "$(PREFIX)"
-	install -m 755 bin/macdrop-rx "$(PREFIX)/macdrop-rx"
-	install -m 755 bin/macdrop-tx "$(PREFIX)/macdrop-tx"
-	@echo "Installed macdrop-rx and macdrop-tx to $(PREFIX)"
+	install -m 755 bin/macdrop "$(PREFIX)/macdrop"
+	ln -sf macdrop "$(PREFIX)/macdrop-rx"
+	ln -sf macdrop "$(PREFIX)/macdrop-tx"
+	@echo "Installed macdrop (and macdrop-rx / macdrop-tx symlinks) to $(PREFIX)"
 
 uninstall:
-	rm -f "$(PREFIX)/macdrop-rx" "$(PREFIX)/macdrop-tx"
+	rm -f "$(PREFIX)/macdrop" "$(PREFIX)/macdrop-rx" "$(PREFIX)/macdrop-tx"
 
 clean:
 	rm -rf bin
