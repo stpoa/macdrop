@@ -112,6 +112,7 @@ Set up global keyboard shortcuts on your sending Mac using the built-in **Shortc
 | `--no-save` | Do not write received images to disk | `false` |
 | `--no-beep` | Disable system beep after receiving | `false` |
 | `--uuid <uuid>` | Override primary BLE service UUID | `7E570001-0000-1000-8000-00805F9B34FB` |
+| `-v, --verbose` | Print diagnostic logs | `false` |
 | `-h, --help` | Show help | |
 
 ### `macdrop-tx`
@@ -125,6 +126,8 @@ Set up global keyboard shortcuts on your sending Mac using the built-in **Shortc
 | `--name <name>` | Connect only to a receiver advertising this BLE name | any `MacDrop` service |
 | `--max-width <px>` | Max screenshot dimension in pixels | `1280` |
 | `--quality <1-100>` | JPEG quality for screenshots | `70` |
+| `--chunk-size <bytes>` | Max BLE chunk size in bytes | `512` |
+| `--fast` | Use paced `writeWithoutResponse` instead of acknowledged writes | `false` |
 | `--timeout <sec>` | Discovery / inactivity timeout in seconds | `15` |
 | `--uuid <uuid>` | Override primary BLE service UUID | `7E570001-0000-1000-8000-00805F9B34FB` |
 | `-v, --verbose` | Print diagnostic logs to stderr | `false` |
@@ -145,6 +148,7 @@ On `"EOF"`, `macdrop-rx` decodes the buffered bytes as UTF-8 text or `NSImage` a
 
 ## Troubleshooting
 
-- **Bluetooth permission denied:** Open **System Settings → Privacy & Security → Bluetooth** and allow access for Terminal, iTerm2, and/or Shortcuts.
-- **`Timeout — no receiver found`:** Make sure `macdrop-rx` is running and Bluetooth is enabled on both Macs.
+- **Bluetooth permission denied / `Timeout while waiting for Bluetooth`:** Open **System Settings → Privacy & Security → Bluetooth** and allow access for Terminal, iTerm2, and/or Shortcuts.
+- **Timeout or Bluetooth disconnecting during transfer:** Run `~/bin/macdrop-tx -v` and `~/bin/macdrop-rx -v` to see the exact step where it stalls. By default MacDrop uses acknowledged writes (`.withResponse`) so it will not flood `bluetoothd` or drop other Bluetooth peripherals; if your two Macs were previously paired in **System Settings → Bluetooth**, click **Forget This Device** on both Macs (raw CoreBluetooth links do not use system-level pairing and stale keys can cause drops). If `bluetoothd` is stuck, restart it on either Mac with `sudo pkill bluetoothd`.
+- **`Timeout while scanning for receiver`:** Make sure `macdrop-rx` is running and printed `Listening on BLE as "MacDrop"` on the receiving Mac.
 - **Permission prompt never appears in Shortcuts:** Run `~/bin/macdrop-tx` once from Terminal first, or trigger the shortcut directly from the Shortcuts app so macOS prompts for Bluetooth and Screen Recording permissions.

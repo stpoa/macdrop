@@ -10,6 +10,7 @@ struct RxConfig {
     var localName = "MacDrop"
     var savePath: String? = "/tmp/macdrop_last.jpg"
     var beep = true
+    var verbose = false
     var serviceUUID = CBUUID(string: defaultServiceUUID)
     var dataUUID = CBUUID(string: defaultDataUUID)
     var ctrlUUID = CBUUID(string: defaultCtrlUUID)
@@ -28,6 +29,7 @@ func printUsage() {
       --no-save          Do not write received images to disk
       --no-beep          Disable system beep after receiving payload
       --uuid <uuid>      Override primary BLE service UUID
+      -v, --verbose      Print diagnostic logs
       -h, --help         Show this help message
     """)
 }
@@ -54,6 +56,8 @@ func parseArgs() -> RxConfig {
             i += 1
             guard i < args.count else { fputs("Missing value for --uuid\n", stderr); exit(2) }
             cfg.serviceUUID = CBUUID(string: args[i])
+        case "-v", "--verbose":
+            cfg.verbose = true
         case "-h", "--help":
             printUsage()
             exit(0)
@@ -90,12 +94,18 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
         fflush(stdout)
     }
 
+    private func debug(_ msg: String) {
+        if config.verbose {
+            log("[debug] \(msg)")
+        }
+    }
+
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         switch peripheral.state {
         case .poweredOn:
             let dataChar = CBMutableCharacteristic(
                 type: config.dataUUID,
-                properties: [.writeWithoutResponse],
+                properties: [.write, .writeWithoutResponse],
                 value: nil,
                 permissions: [.writeable]
             )
@@ -145,35 +155,38 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
-        var firstCtrlRequest: CBATTRequest?
+        var finishedPayload: (mode: String, data: Data)?
 
         for req in requests {
             if req.characteristic.uuid == config.ctrlUUID {
-                if firstCtrlRequest == nil {
-                    firstCtrlRequest = req
-                }
                 guard let val = req.value, let cmd = String(data: val, encoding: .utf8) else {
                     continue
                 }
                 if cmd == "TXT" || cmd == "IMG" {
                     buffer.removeAll(keepingCapacity: true)
                     mode = cmd
+                    debug("Transfer started (\(cmd))")
                 } else if cmd == "EOF" {
-                    handleEOF()
+                    finishedPayload = (mode, buffer)
                     buffer.removeAll(keepingCapacity: false)
                 }
             } else if req.characteristic.uuid == config.dataUUID, let val = req.value {
                 buffer.append(val)
+                debug("Chunk +\(val.count) B (total \(buffer.count) B)")
             }
         }
 
-        if let req = firstCtrlRequest {
-            peripheral.respond(to: req, withResult: .success)
+        if let first = requests.first {
+            peripheral.respond(to: first, withResult: .success)
+        }
+
+        if let payload = finishedPayload {
+            handleEOF(mode: payload.mode, data: payload.data)
         }
     }
 
-    private func handleEOF() {
-        guard !buffer.isEmpty else {
+    private func handleEOF(mode: String, data: Data) {
+        guard !data.isEmpty else {
             log("Ignored empty \(mode) payload.")
             return
         }
@@ -182,28 +195,28 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate {
         pb.clearContents()
 
         if mode == "TXT" {
-            if let str = String(data: buffer, encoding: .utf8) {
+            if let str = String(data: data, encoding: .utf8) {
                 pb.setString(str, forType: .string)
-                log("Received text (\(buffer.count) B) -> copied to clipboard")
+                log("Received text (\(data.count) B) -> copied to clipboard")
             } else {
-                fputs("Failed to decode UTF-8 text payload (\(buffer.count) B)\n", stderr)
+                fputs("Failed to decode UTF-8 text payload (\(data.count) B)\n", stderr)
                 return
             }
         } else if mode == "IMG" {
-            if let img = NSImage(data: buffer) {
+            if let img = NSImage(data: data) {
                 pb.writeObjects([img])
                 if let savePath = config.savePath {
                     do {
-                        try buffer.write(to: URL(fileURLWithPath: savePath))
-                        log("Received image (\(buffer.count) B) -> clipboard (Cmd+V) & \(savePath)")
+                        try data.write(to: URL(fileURLWithPath: savePath))
+                        log("Received image (\(data.count) B) -> clipboard (Cmd+V) & \(savePath)")
                     } catch {
-                        log("Received image (\(buffer.count) B) -> clipboard (failed to write \(savePath): \(error.localizedDescription))")
+                        log("Received image (\(data.count) B) -> clipboard (failed to write \(savePath): \(error.localizedDescription))")
                     }
                 } else {
-                    log("Received image (\(buffer.count) B) -> clipboard (Cmd+V)")
+                    log("Received image (\(data.count) B) -> clipboard (Cmd+V)")
                 }
             } else {
-                fputs("Failed to decode image payload (\(buffer.count) B)\n", stderr)
+                fputs("Failed to decode image payload (\(data.count) B)\n", stderr)
                 return
             }
         }

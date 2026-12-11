@@ -20,6 +20,8 @@ struct TxConfig {
     var maxWidth: Int = 1280
     var quality: Int = 70
     var timeoutSeconds: TimeInterval = 15
+    var chunkSize: Int = 512
+    var fastMode: Bool = false
     var verbose: Bool = false
     var serviceUUID = CBUUID(string: defaultServiceUUID)
     var dataUUID = CBUUID(string: defaultDataUUID)
@@ -43,7 +45,9 @@ func printUsage() {
       --name <name>          Connect only to receiver advertising this BLE name
       --max-width <px>       Max screenshot dimension in pixels (default: 1280)
       --quality <1-100>      JPEG quality for screenshots (default: 70)
-      --timeout <seconds>    Inactivity/discovery timeout in seconds (default: 15)
+      --chunk-size <bytes>   Max BLE chunk size in bytes (default: 512)
+      --fast                 Use paced writeWithoutResponse instead of acknowledged writes
+      --timeout <seconds>    Discovery/inactivity timeout in seconds (default: 15)
       --uuid <uuid>          Override primary BLE service UUID
       -v, --verbose          Print diagnostic logs
       -h, --help             Show this help message
@@ -84,6 +88,14 @@ func parseArgs() -> TxConfig {
                 fputs("Invalid value for --quality (expected 1-100)\n", stderr); exit(2)
             }
             cfg.quality = q
+        case "--chunk-size":
+            i += 1
+            guard i < args.count, let c = Int(args[i]), c >= 20 else {
+                fputs("Invalid value for --chunk-size (expected >= 20)\n", stderr); exit(2)
+            }
+            cfg.chunkSize = c
+        case "--fast":
+            cfg.fastMode = true
         case "--timeout":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else {
@@ -114,7 +126,6 @@ func isImageFile(path: String, data: Data) -> Bool {
     if ["jpg", "jpeg", "png", "gif", "webp", "heic", "tiff", "tif", "bmp"].contains(ext) {
         return true
     }
-    // Check JPEG/PNG magic bytes
     if data.starts(with: [0xFF, 0xD8, 0xFF]) || data.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
         return true
     }
@@ -199,7 +210,19 @@ func loadPayload(config: TxConfig) -> (mode: String, data: Data) {
     }
 }
 
-final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+func stateLabel(_ state: CBManagerState) -> String {
+    switch state {
+    case .unknown: return "unknown"
+    case .resetting: return "resetting"
+    case .unsupported: return "unsupported"
+    case .unauthorized: return "unauthorized"
+    case .poweredOff: return "poweredOff"
+    case .poweredOn: return "poweredOn"
+    @unknown default: return "unknown(\(state.rawValue))"
+    }
+}
+
+final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
     private let config: TxConfig
     private let mode: String
     private let payload: Data
@@ -209,6 +232,10 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private var ctrlChar: CBCharacteristic?
     private var offset = 0
     private var sentEOF = false
+    private var finishing = false
+    private var useWithResponse = true
+    private var retriesLeft = 2
+    private var stage = "waiting for Bluetooth"
     private var timeoutWorkItem: DispatchWorkItem?
 
     init(config: TxConfig, mode: String, payload: Data) {
@@ -216,7 +243,7 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         self.mode = mode
         self.payload = payload
         super.init()
-        resetTimeout(reason: "Timeout — no receiver found")
+        resetTimeout(stage: "waiting for Bluetooth")
         self.cm = CBCentralManager(delegate: self, queue: nil)
     }
 
@@ -226,12 +253,18 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    private func resetTimeout(reason: String) {
+    private func resetTimeout(stage: String) {
+        self.stage = stage
         timeoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            fputs("\(reason)\n", stderr)
-            if let target = self?.target {
-                self?.cm.cancelPeripheralConnection(target)
+            guard let self = self else { return }
+            let st = stateLabel(self.cm.state)
+            fputs("Timeout while \(self.stage) (Bluetooth state: \(st)).\n", stderr)
+            if self.cm.state == .unknown || self.cm.state == .unauthorized {
+                fputs("Check System Settings -> Privacy & Security -> Bluetooth for your Terminal/Shortcuts app.\n", stderr)
+            }
+            if let target = self.target {
+                self.cm.cancelPeripheralConnection(target)
             }
             exit(1)
         }
@@ -239,10 +272,33 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + config.timeoutSeconds, execute: item)
     }
 
+    private func retryOrFail(reason: String) {
+        if retriesLeft > 0 && !finishing {
+            retriesLeft -= 1
+            debug("\(reason). Retrying (\(retriesLeft) left)...")
+            target = nil
+            dataChar = nil
+            ctrlChar = nil
+            offset = 0
+            sentEOF = false
+            resetTimeout(stage: "retrying connection")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self = self, self.cm.state == .poweredOn else { return }
+                self.resetTimeout(stage: "scanning for receiver")
+                self.cm.scanForPeripherals(withServices: [self.config.serviceUUID], options: nil)
+            }
+        } else {
+            fputs("\(reason)\n", stderr)
+            exit(1)
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        debug("Bluetooth state changed: \(stateLabel(central.state))")
         switch central.state {
         case .poweredOn:
-            debug("Bluetooth powered on, scanning for \(config.serviceUUID.uuidString)...")
+            resetTimeout(stage: "scanning for receiver")
+            debug("Scanning for \(config.serviceUUID.uuidString)...")
             cm.scanForPeripherals(withServices: [config.serviceUUID], options: nil)
         case .poweredOff:
             fputs("Bluetooth is powered off.\n", stderr)
@@ -276,100 +332,151 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         cm.stopScan()
         target = peripheral
         peripheral.delegate = self
-        resetTimeout(reason: "Timeout — failed to connect or complete transfer")
+        resetTimeout(stage: "connecting to receiver")
         cm.connect(peripheral, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         debug("Connected, discovering services...")
-        resetTimeout(reason: "Timeout — service discovery stalled")
+        resetTimeout(stage: "discovering BLE services")
         peripheral.discoverServices([config.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        fputs("Failed to connect: \(error?.localizedDescription ?? "unknown error")\n", stderr)
-        exit(1)
+        retryOrFail(reason: "Failed to connect: \(error?.localizedDescription ?? "unknown error")")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        if !sentEOF {
-            fputs("Disconnected unexpectedly before transfer finished: \(error?.localizedDescription ?? "no error")\n", stderr)
-            exit(1)
+        if finishing {
+            timeoutWorkItem?.cancel()
+            exit(0)
         }
+        retryOrFail(reason: "Disconnected before transfer finished: \(error?.localizedDescription ?? "connection dropped")")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error = error {
-            fputs("Service discovery error: \(error.localizedDescription)\n", stderr)
-            exit(1)
+            retryOrFail(reason: "Service discovery error: \(error.localizedDescription)")
+            return
         }
         guard let svc = peripheral.services?.first(where: { $0.uuid == config.serviceUUID }) else {
             fputs("MacDrop BLE service not found on peripheral.\n", stderr)
             exit(1)
         }
+        resetTimeout(stage: "discovering BLE characteristics")
         peripheral.discoverCharacteristics([config.dataUUID, config.ctrlUUID], for: svc)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         if let error = error {
-            fputs("Characteristic discovery error: \(error.localizedDescription)\n", stderr)
-            exit(1)
+            retryOrFail(reason: "Characteristic discovery error: \(error.localizedDescription)")
+            return
         }
         for c in service.characteristics ?? [] {
             if c.uuid == config.dataUUID { dataChar = c }
             if c.uuid == config.ctrlUUID { ctrlChar = c }
         }
-        guard let ctrl = ctrlChar, dataChar != nil else {
+        guard let ctrl = ctrlChar, let data = dataChar else {
             fputs("Required BLE characteristics not found.\n", stderr)
             exit(1)
         }
+
+        useWithResponse = !config.fastMode && data.properties.contains(.write)
+        debug("Transfer mode: \(useWithResponse ? "acknowledged (.withResponse)" : "paced (.withoutResponse)")")
         debug("Sending mode header: \(mode) (\(payload.count) B)")
-        resetTimeout(reason: "Timeout — control write stalled")
+        resetTimeout(stage: "sending mode header")
         peripheral.writeValue(Data(mode.utf8), for: ctrl, type: .withResponse)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error = error {
-            fputs("BLE write error: \(error.localizedDescription)\n", stderr)
-            exit(1)
+            retryOrFail(reason: "BLE write error: \(error.localizedDescription)")
+            return
         }
-        if !sentEOF {
-            pumpChunks()
-        } else {
+
+        if sentEOF {
             timeoutWorkItem?.cancel()
+            finishing = true
             print("Sent \(payload.count) B (\(mode))")
             cm.cancelPeripheralConnection(peripheral)
-            exit(0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                exit(0)
+            }
+            return
+        }
+
+        if useWithResponse {
+            sendNextAckedChunk()
+        } else {
+            pumpFastChunks()
         }
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        pumpChunks()
+        if !useWithResponse && !sentEOF {
+            pumpFastChunks()
+        }
     }
 
-    private func pumpChunks() {
+    private func sendNextAckedChunk() {
         guard let p = target, let dc = dataChar, let cc = ctrlChar else { return }
-        let mtu = max(20, p.maximumWriteValueLength(for: .withoutResponse))
-        var wroteAny = false
 
-        while offset < payload.count && p.canSendWriteWithoutResponse {
+        if offset >= payload.count {
+            sendEOF(peripheral: p, ctrlChar: cc)
+            return
+        }
+
+        let singlePduLimit = max(20, p.maximumWriteValueLength(for: .withoutResponse))
+        let maxWithResp = max(20, p.maximumWriteValueLength(for: .withResponse))
+        let mtu = min(singlePduLimit, maxWithResp, config.chunkSize)
+        let end = min(offset + mtu, payload.count)
+        let chunk = payload.subdata(in: offset..<end)
+        offset = end
+
+        debug("Sending chunk -> \(offset)/\(payload.count) B")
+        resetTimeout(stage: "sending data (\(offset)/\(payload.count) B)")
+        p.writeValue(chunk, for: dc, type: .withResponse)
+    }
+
+    private func pumpFastChunks() {
+        guard let p = target, let dc = dataChar, ctrlChar != nil else { return }
+        let mtu = min(max(20, p.maximumWriteValueLength(for: .withoutResponse)), config.chunkSize)
+
+        // Pace bursts to avoid saturating macOS bluetoothd TX buffers / dropping other BT devices.
+        var burst = 0
+        while offset < payload.count && p.canSendWriteWithoutResponse && burst < 2 {
             let end = min(offset + mtu, payload.count)
             p.writeValue(payload.subdata(in: offset..<end), for: dc, type: .withoutResponse)
             offset = end
-            wroteAny = true
+            burst += 1
         }
 
-        if wroteAny {
+        if burst > 0 {
             debug("Progress: \(offset)/\(payload.count) B")
-            resetTimeout(reason: "Timeout — BLE data transfer stalled")
+            resetTimeout(stage: "sending data (\(offset)/\(payload.count) B)")
         }
 
-        if offset >= payload.count && !sentEOF {
-            sentEOF = true
-            debug("Sending EOF...")
-            resetTimeout(reason: "Timeout — EOF acknowledgment stalled")
-            p.writeValue(Data("EOF".utf8), for: cc, type: .withResponse)
+        if offset < payload.count {
+            if p.canSendWriteWithoutResponse {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                    self?.pumpFastChunks()
+                }
+            }
+        } else if !sentEOF {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self = self, !self.sentEOF,
+                      let target = self.target, let cc = self.ctrlChar else { return }
+                self.sendEOF(peripheral: target, ctrlChar: cc)
+            }
         }
+    }
+
+    private func sendEOF(peripheral: CBPeripheral, ctrlChar: CBCharacteristic) {
+        guard !sentEOF else { return }
+        sentEOF = true
+        debug("Sending EOF...")
+        resetTimeout(stage: "waiting for EOF acknowledgment")
+        peripheral.writeValue(Data("EOF".utf8), for: ctrlChar, type: .withResponse)
     }
 }
 
