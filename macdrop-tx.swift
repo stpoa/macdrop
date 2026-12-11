@@ -1,6 +1,8 @@
 import Foundation
 import CoreBluetooth
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 let defaultServiceUUID = "7E570001-0000-1000-8000-00805F9B34FB"
 let defaultDataUUID    = "7E570002-0000-1000-8000-00805F9B34FB"
@@ -8,6 +10,7 @@ let defaultCtrlUUID    = "7E570003-0000-1000-8000-00805F9B34FB"
 
 enum InputSource {
     case clipboard
+    case clipboardImage
     case screenshot
     case text(String)
     case file(String)
@@ -19,6 +22,7 @@ struct TxConfig {
     var targetName: String? = nil
     var maxWidth: Int = 1280
     var quality: Int = 70
+    var rawImage: Bool = false
     var timeoutSeconds: TimeInterval = 15
     var chunkSize: Int = 512
     var fastMode: Bool = false
@@ -32,10 +36,11 @@ func printUsage() {
     print("""
     Usage: macdrop-tx [options]
 
-    Sends clipboard text, an interactive screenshot, a file, or stdin over Bluetooth
-    Low Energy (BLE) to a running macdrop-rx instance.
+    Sends clipboard content (text or image), an interactive screenshot, a file, or stdin
+    over Bluetooth Low Energy (BLE) to a running macdrop-rx instance.
 
-    Modes (default: send current clipboard text):
+    Modes (default: auto-detect clipboard text or image):
+      -i, --image            Send image from the clipboard (e.g. after Cmd+Ctrl+Shift+4)
       -s, --screenshot       Capture an interactive screenshot and send as JPEG
       -t, --text <text>      Send text passed directly on the command line
       -f, --file <path>      Send a file (image or UTF-8 text)
@@ -43,8 +48,9 @@ func printUsage() {
 
     Options:
       --name <name>          Connect only to receiver advertising this BLE name
-      --max-width <px>       Max screenshot dimension in pixels (default: 1280)
-      --quality <1-100>      JPEG quality for screenshots (default: 70)
+      --max-width <px>       Max image dimension in pixels (default: 1280)
+      --quality <1-100>      JPEG quality for images (default: 70)
+      --raw                  Send image file/clipboard data without resizing or re-encoding
       --chunk-size <bytes>   Max BLE chunk size in bytes (default: 512)
       --fast                 Use paced writeWithoutResponse instead of acknowledged writes
       --timeout <seconds>    Discovery/inactivity timeout in seconds (default: 15)
@@ -60,6 +66,8 @@ func parseArgs() -> TxConfig {
     let args = CommandLine.arguments
     while i < args.count {
         switch args[i] {
+        case "-i", "--image":
+            cfg.source = .clipboardImage
         case "-s", "--screenshot":
             cfg.source = .screenshot
         case "-t", "--text":
@@ -88,6 +96,8 @@ func parseArgs() -> TxConfig {
                 fputs("Invalid value for --quality (expected 1-100)\n", stderr); exit(2)
             }
             cfg.quality = q
+        case "--raw":
+            cfg.rawImage = true
         case "--chunk-size":
             i += 1
             guard i < args.count, let c = Int(args[i]), c >= 20 else {
@@ -132,6 +142,69 @@ func isImageFile(path: String, data: Data) -> Bool {
     return false
 }
 
+func compressToJPEG(_ data: Data, maxWidth: Int, quality: Int) -> Data? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let fullImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        return nil
+    }
+
+    let cgImage: CGImage
+    if max(fullImage.width, fullImage.height) > maxWidth {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxWidth,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        cgImage = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) ?? fullImage
+    } else {
+        cgImage = fullImage
+    }
+
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    let destOpts: [CFString: Any] = [
+        kCGImageDestinationLossyCompressionQuality: Double(quality) / 100.0
+    ]
+    CGImageDestinationAddImage(dest, cgImage, destOpts as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return out as Data
+}
+
+func prepareImageData(_ data: Data, config: TxConfig) -> Data {
+    if config.rawImage {
+        return data
+    }
+    if let compressed = compressToJPEG(data, maxWidth: config.maxWidth, quality: config.quality), !compressed.isEmpty {
+        if config.verbose {
+            fputs("[macdrop-tx] Compressed image: \(data.count) B -> \(compressed.count) B JPEG\n", stderr)
+        }
+        return compressed
+    }
+    return data
+}
+
+func readClipboardImageData(_ pb: NSPasteboard) -> Data? {
+    if let png = pb.data(forType: .png), !png.isEmpty {
+        return png
+    }
+    if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
+        return tiff
+    }
+    if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+        for url in urls {
+            if let data = try? Data(contentsOf: url), !data.isEmpty, isImageFile(path: url.path, data: data) {
+                return data
+            }
+        }
+    }
+    if let img = NSImage(pasteboard: pb), let tiff = img.tiffRepresentation, !tiff.isEmpty {
+        return tiff
+    }
+    return nil
+}
+
 func loadPayload(config: TxConfig) -> (mode: String, data: Data) {
     switch config.source {
     case .screenshot:
@@ -153,34 +226,47 @@ func loadPayload(config: TxConfig) -> (mode: String, data: Data) {
             exit(1)
         }
 
-        let sips = Process()
-        sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-        sips.arguments = [
-            "-Z", String(config.maxWidth),
-            "-s", "formatOptions", String(config.quality),
-            tmp.path
-        ]
-        sips.standardOutput = FileHandle.nullDevice
-        sips.standardError = FileHandle.nullDevice
-        do {
-            try sips.run()
-            sips.waitUntilExit()
-        } catch {
-            fputs("Failed to resize screenshot with sips: \(error.localizedDescription)\n", stderr)
-            exit(1)
-        }
-
-        guard let data = try? Data(contentsOf: tmp), !data.isEmpty else {
+        guard let raw = try? Data(contentsOf: tmp), !raw.isEmpty else {
             fputs("Captured screenshot file is empty.\n", stderr)
             exit(1)
         }
-        return ("IMG", data)
+        return ("IMG", prepareImageData(raw, config: config))
+
+    case .clipboardImage:
+        let pb = NSPasteboard.general
+        guard let imgData = readClipboardImageData(pb) else {
+            fputs("Clipboard has no image.\n", stderr)
+            exit(1)
+        }
+        return ("IMG", prepareImageData(imgData, config: config))
 
     case .clipboard:
-        if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+        let pb = NSPasteboard.general
+        let text = pb.string(forType: .string)
+
+        // If clipboard has an image file URL (e.g. Cmd+C on an image in Finder), prefer the image.
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            for url in urls {
+                if let data = try? Data(contentsOf: url), !data.isEmpty, isImageFile(path: url.path, data: data) {
+                    return ("IMG", prepareImageData(data, config: config))
+                }
+            }
+        }
+
+        // If clipboard has image data (e.g. Cmd+Ctrl+Shift+4) and no plain text, send image.
+        if (text ?? "").isEmpty, let imgData = readClipboardImageData(pb) {
+            return ("IMG", prepareImageData(imgData, config: config))
+        }
+
+        if let str = text, !str.isEmpty {
             return ("TXT", Data(str.utf8))
         }
-        fputs("Clipboard has no text.\n", stderr)
+
+        if let imgData = readClipboardImageData(pb) {
+            return ("IMG", prepareImageData(imgData, config: config))
+        }
+
+        fputs("Clipboard has no text or image.\n", stderr)
         exit(1)
 
     case .text(let str):
@@ -196,8 +282,10 @@ func loadPayload(config: TxConfig) -> (mode: String, data: Data) {
             fputs("Failed to read file or file is empty: \(path)\n", stderr)
             exit(1)
         }
-        let mode = isImageFile(path: url.path, data: data) ? "IMG" : "TXT"
-        return (mode, data)
+        if isImageFile(path: url.path, data: data) {
+            return ("IMG", prepareImageData(data, config: config))
+        }
+        return ("TXT", data)
 
     case .stdin:
         let data = FileHandle.standardInput.readDataToEndOfFile()
@@ -205,8 +293,10 @@ func loadPayload(config: TxConfig) -> (mode: String, data: Data) {
             fputs("Standard input is empty.\n", stderr)
             exit(1)
         }
-        let mode = isImageFile(path: "", data: data) ? "IMG" : "TXT"
-        return (mode, data)
+        if isImageFile(path: "", data: data) {
+            return ("IMG", prepareImageData(data, config: config))
+        }
+        return ("TXT", data)
     }
 }
 

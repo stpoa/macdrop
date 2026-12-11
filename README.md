@@ -63,10 +63,13 @@ When a payload arrives, `macdrop-rx` copies it directly to the macOS clipboard (
 On the sending Mac:
 
 ```bash
-# Send current clipboard text
+# Send current clipboard content (auto-detects text OR image, e.g. after Cmd+Ctrl+Shift+4)
 ~/bin/macdrop-tx
 
-# Interactive area screenshot -> resize & JPEG compress -> send to remote clipboard
+# Explicitly send an image from the clipboard (compressed to JPEG)
+~/bin/macdrop-tx -i
+
+# Interactive area screenshot (requires Screen Recording permission) -> JPEG -> remote clipboard
 ~/bin/macdrop-tx -s
 
 # Send text directly
@@ -79,6 +82,8 @@ On the sending Mac:
 pbpaste | ~/bin/macdrop-tx -
 ```
 
+> **Corporate Mac tip (no Screen Recording permission needed):** If MDM blocks Screen Recording permission for Terminal/Shortcuts so `-s` cannot run `screencapture`, use macOS's built-in **`Cmd + Ctrl + Shift + 4`** to capture a region to your clipboard, then run **`~/bin/macdrop-tx`** (or trigger your shortcut). It automatically compresses the clipboard image to JPEG and sends it over BLE.
+
 > **Tip (two-way transfers):** You can install MacDrop on both Macs and swap roles anytime by running `macdrop-rx` on whichever Mac should receive. If multiple pairs of Macs are in the same room, give each pair a distinct `--name` (e.g., `macdrop-rx --name DeskMac` and `macdrop-tx --name DeskMac`).
 
 ---
@@ -87,15 +92,14 @@ pbpaste | ~/bin/macdrop-tx -
 
 Set up global keyboard shortcuts on your sending Mac using the built-in **Shortcuts** app:
 
-1. Open **Shortcuts** → create a new shortcut → add **Run Shell Script** (`Zaznacz / Uruchom skrypt powłoki`).
-2. **Shortcut 1 — Screenshot to remote clipboard** (e.g., `Cmd + Shift + 1`):
-   ```bash
-   ~/bin/macdrop-tx -s
-   ```
-   Press `Cmd + Shift + 1` → drag to select a region → 1–2 seconds later you hear a beep on the receiving Mac → press `Cmd + V`.
-3. **Shortcut 2 — Clipboard text to remote clipboard** (e.g., `Cmd + Shift + 2`):
+1. Open **Shortcuts** → create a new shortcut → add **Run Shell Script**.
+2. **Send clipboard (text or image after `Cmd + Ctrl + Shift + 4`)** (e.g., `Cmd + Shift + 2`):
    ```bash
    ~/bin/macdrop-tx
+   ```
+3. *(Optional, if Screen Recording is allowed)* **Direct screenshot to remote clipboard** (e.g., `Cmd + Shift + 1`):
+   ```bash
+   ~/bin/macdrop-tx -s
    ```
 4. In each shortcut's **Details (i)** panel, enable **Use as Quick Action / Keyboard Shortcut** and assign your hotkey.
 
@@ -119,13 +123,15 @@ Set up global keyboard shortcuts on your sending Mac using the built-in **Shortc
 
 | Option | Description | Default |
 |---|---|---|
-| `-s, --screenshot` | Interactive screenshot (`screencapture -i`) resized & compressed | clipboard mode |
+| `-i, --image` | Force reading an image from the clipboard | auto-detects text or image |
+| `-s, --screenshot` | Interactive screenshot (`screencapture -i`) resized & compressed | auto clipboard mode |
 | `-t, --text <text>` | Send text passed directly as an argument | |
 | `-f, --file <path>` | Send an image or UTF-8 text file | |
 | `-, --stdin` | Read payload from stdin | |
 | `--name <name>` | Connect only to a receiver advertising this BLE name | any `MacDrop` service |
-| `--max-width <px>` | Max screenshot dimension in pixels | `1280` |
-| `--quality <1-100>` | JPEG quality for screenshots | `70` |
+| `--max-width <px>` | Max image dimension in pixels | `1280` |
+| `--quality <1-100>` | JPEG quality for images | `70` |
+| `--raw` | Send image without resizing or JPEG re-encoding | `false` |
 | `--chunk-size <bytes>` | Max BLE chunk size in bytes | `512` |
 | `--fast` | Use paced `writeWithoutResponse` instead of acknowledged writes | `false` |
 | `--timeout <sec>` | Discovery / inactivity timeout in seconds | `15` |
