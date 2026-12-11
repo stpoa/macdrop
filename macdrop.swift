@@ -228,6 +228,41 @@ func authLabel(_ auth: CBManagerAuthorization) -> String {
     }
 }
 
+func formatBytes(_ bytes: Int) -> String {
+    if bytes < 1024 {
+        return "\(bytes) B"
+    } else if bytes < 1024 * 1024 {
+        return String(format: "%.1f KB", Double(bytes) / 1024.0)
+    } else {
+        return String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+}
+
+func renderProgressBar(label: String, current: Int, total: Int?, startTime: Date?) -> String {
+    let speedStr: String
+    if let start = startTime {
+        let elapsed = Date().timeIntervalSince(start)
+        if elapsed >= 0.2 && current > 0 {
+            speedStr = "  \(formatBytes(Int(Double(current) / elapsed)))/s"
+        } else {
+            speedStr = ""
+        }
+    } else {
+        speedStr = ""
+    }
+
+    if let total = total, total > 0 {
+        let ratio = min(1.0, max(0.0, Double(current) / Double(total)))
+        let width = 20
+        let filled = Int((ratio * Double(width)).rounded(.down))
+        let bar = String(repeating: "█", count: filled) + String(repeating: "░", count: width - filled)
+        let pct = Int((ratio * 100.0).rounded())
+        return String(format: "%@ [%@] %3d%%  %@ / %@%@", label, bar, pct, formatBytes(current), formatBytes(total), speedStr)
+    } else {
+        return "\(label)  \(formatBytes(current))\(speedStr)"
+    }
+}
+
 func isImageFile(path: String, data: Data) -> Bool {
     let ext = (path as NSString).pathExtension.lowercased()
     if ["jpg", "jpeg", "png", "gif", "webp", "heic", "tiff", "tif", "bmp"].contains(ext) {
@@ -398,6 +433,10 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
     private var pm: CBPeripheralManager!
     private var buffer = Data()
     private var mode = "TXT"
+    private var expectedBytes: Int?
+    private var transferStart: Date?
+    private var lastProgressDraw = Date.distantPast
+    private var hasActiveProgressLine = false
     private var ready = false
     private let onReady: (() -> Void)?
     private let timeFormatter: DateFormatter = {
@@ -419,7 +458,35 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
         }
     }
 
+    private func clearProgressLine() {
+        if hasActiveProgressLine {
+            fputs("\r\u{001B}[K", stdout)
+            fflush(stdout)
+            hasActiveProgressLine = false
+        }
+    }
+
+    private func drawProgress(force: Bool = false) {
+        guard !config.verbose, isatty(STDOUT_FILENO) != 0 else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastProgressDraw) < 0.08 {
+            return
+        }
+        lastProgressDraw = now
+        let ts = timeFormatter.string(from: now)
+        let line = renderProgressBar(
+            label: "[\(ts)] Receiving \(mode)",
+            current: buffer.count,
+            total: expectedBytes,
+            startTime: transferStart
+        )
+        fputs("\r\u{001B}[K\(line)", stdout)
+        fflush(stdout)
+        hasActiveProgressLine = true
+    }
+
     func log(_ msg: String) {
+        clearProgressLine()
         let ts = timeFormatter.string(from: Date())
         print("[\(ts)] \(msg)")
         fflush(stdout)
@@ -489,7 +556,8 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
-        var finishedPayload: (mode: String, data: Data)?
+        var finishedPayload: (mode: String, data: Data, elapsed: TimeInterval?)?
+        var receivedData = false
 
         for req in requests {
             if req.characteristic.uuid == config.ctrlUUID {
@@ -497,15 +565,28 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
                     continue
                 }
                 if cmd == "TXT" || cmd == "IMG" {
+                    clearProgressLine()
                     buffer.removeAll(keepingCapacity: true)
                     mode = cmd
+                    expectedBytes = nil
+                    transferStart = Date()
                     debug("Transfer started (\(cmd))")
+                } else if cmd.hasPrefix("LEN:"), let len = Int(cmd.dropFirst(4)), len > 0 {
+                    expectedBytes = len
+                    if transferStart == nil { transferStart = Date() }
+                    debug("Expected payload size: \(len) B")
+                    drawProgress(force: true)
                 } else if cmd == "EOF" {
-                    finishedPayload = (mode, buffer)
+                    let elapsed = transferStart.map { Date().timeIntervalSince($0) }
+                    finishedPayload = (mode, buffer, elapsed)
                     buffer.removeAll(keepingCapacity: false)
+                    expectedBytes = nil
+                    transferStart = nil
                 }
             } else if req.characteristic.uuid == config.dataUUID, let val = req.value {
+                if transferStart == nil { transferStart = Date() }
                 buffer.append(val)
+                receivedData = true
                 debug("Chunk +\(val.count) B (total \(buffer.count) B)")
             }
         }
@@ -514,12 +595,20 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
             peripheral.respond(to: first, withResult: .success)
         }
 
+        if receivedData && finishedPayload == nil {
+            let isDone = expectedBytes.map { buffer.count >= $0 } ?? false
+            if isDone || buffer.count >= 512 {
+                drawProgress(force: isDone)
+            }
+        }
+
         if let payload = finishedPayload {
-            handleEOF(mode: payload.mode, data: payload.data)
+            clearProgressLine()
+            handleEOF(mode: payload.mode, data: payload.data, elapsed: payload.elapsed)
         }
     }
 
-    private func handleEOF(mode: String, data: Data) {
+    private func handleEOF(mode: String, data: Data, elapsed: TimeInterval?) {
         guard !data.isEmpty else {
             log("Ignored empty \(mode) payload.")
             return
@@ -528,10 +617,18 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
         let pb = NSPasteboard.general
         pb.clearContents()
 
+        let stats: String
+        if let elapsed = elapsed, elapsed >= 0.2 {
+            let speed = Int(Double(data.count) / elapsed)
+            stats = "\(formatBytes(data.count)) in \(String(format: "%.1fs", elapsed)), \(formatBytes(speed))/s"
+        } else {
+            stats = "\(data.count) B"
+        }
+
         if mode == "TXT" {
             if let str = String(data: data, encoding: .utf8) {
                 pb.setString(str, forType: .string)
-                log("Received text (\(data.count) B) -> copied to clipboard")
+                log("Received text (\(stats)) -> copied to clipboard")
             } else {
                 fputs("Failed to decode UTF-8 text payload (\(data.count) B)\n", stderr)
                 return
@@ -542,12 +639,12 @@ final class Receiver: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable
                 if let savePath = config.savePath {
                     do {
                         try data.write(to: URL(fileURLWithPath: savePath))
-                        log("Received image (\(data.count) B) -> clipboard (Cmd+V) & \(savePath)")
+                        log("Received image (\(stats)) -> clipboard (Cmd+V) & \(savePath)")
                     } catch {
-                        log("Received image (\(data.count) B) -> clipboard (failed to write \(savePath): \(error.localizedDescription))")
+                        log("Received image (\(stats)) -> clipboard (failed to write \(savePath): \(error.localizedDescription))")
                     }
                 } else {
-                    log("Received image (\(data.count) B) -> clipboard (Cmd+V)")
+                    log("Received image (\(stats)) -> clipboard (Cmd+V)")
                 }
             } else {
                 fputs("Failed to decode image payload (\(data.count) B)\n", stderr)
@@ -565,26 +662,31 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
     private let config: MacDropConfig
     private let mode: String
     private let payload: Data
-    private let onSuccess: (Int, String) -> Void
+    private let onSuccess: (Int, String, TimeInterval?) -> Void
     private let onFailure: (String) -> Void
     private var cm: CBCentralManager!
     private var target: CBPeripheral?
     private var dataChar: CBCharacteristic?
     private var ctrlChar: CBCharacteristic?
     private var offset = 0
+    private var confirmedOffset = 0
+    private var sentLen = false
     private var sentEOF = false
     private var finishing = false
     private var finished = false
     private var useWithResponse = true
     private var retriesLeft = 2
     private var stage = "waiting for Bluetooth"
+    private var transferStart: Date?
+    private var lastProgressDraw = Date.distantPast
+    private var hasActiveProgressLine = false
     private var timeoutWorkItem: DispatchWorkItem?
 
     init(
         config: MacDropConfig,
         mode: String,
         payload: Data,
-        onSuccess: @escaping (Int, String) -> Void,
+        onSuccess: @escaping (Int, String, TimeInterval?) -> Void,
         onFailure: @escaping (String) -> Void
     ) {
         self.config = config
@@ -603,12 +705,40 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
         }
     }
 
+    private func clearProgressLine() {
+        if hasActiveProgressLine {
+            fputs("\r\u{001B}[K", stderr)
+            fflush(stderr)
+            hasActiveProgressLine = false
+        }
+    }
+
+    private func drawProgress(_ bytesSent: Int, force: Bool = false) {
+        guard !config.verbose, isatty(STDERR_FILENO) != 0 else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastProgressDraw) < 0.08 {
+            return
+        }
+        lastProgressDraw = now
+        let line = renderProgressBar(
+            label: "Sending \(mode)",
+            current: bytesSent,
+            total: payload.count,
+            startTime: transferStart
+        )
+        fputs("\r\u{001B}[K\(line)", stderr)
+        fflush(stderr)
+        hasActiveProgressLine = true
+    }
+
     private func finishSuccess() {
         guard !finished else { return }
         finished = true
         timeoutWorkItem?.cancel()
         cm.stopScan()
-        onSuccess(payload.count, mode)
+        clearProgressLine()
+        let elapsed = transferStart.map { Date().timeIntervalSince($0) }
+        onSuccess(payload.count, mode, elapsed)
     }
 
     private func finishFailure(_ message: String) {
@@ -616,6 +746,7 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
         finished = true
         timeoutWorkItem?.cancel()
         cm.stopScan()
+        clearProgressLine()
         if let target = target {
             cm.cancelPeripheralConnection(target)
         }
@@ -643,12 +774,16 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
         guard !finished else { return }
         if retriesLeft > 0 && !finishing {
             retriesLeft -= 1
+            clearProgressLine()
             debug("\(reason). Retrying (\(retriesLeft) left)...")
             target = nil
             dataChar = nil
             ctrlChar = nil
             offset = 0
+            confirmedOffset = 0
+            sentLen = false
             sentEOF = false
+            transferStart = nil
             resetTimeout(stage: "retrying connection")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self = self, !self.finished, self.cm.state == .poweredOn else { return }
@@ -780,6 +915,7 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
         }
 
         if sentEOF {
+            drawProgress(payload.count, force: true)
             timeoutWorkItem?.cancel()
             finishing = true
             cm.cancelPeripheralConnection(peripheral)
@@ -787,6 +923,24 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
                 self?.finishSuccess()
             }
             return
+        }
+
+        if !sentLen {
+            sentLen = true
+            if let ctrl = ctrlChar, payload.count >= 512 {
+                debug("Sending payload size: \(payload.count) B")
+                resetTimeout(stage: "sending payload size")
+                peripheral.writeValue(Data("LEN:\(payload.count)".utf8), for: ctrl, type: .withResponse)
+                return
+            }
+        }
+
+        if transferStart == nil {
+            transferStart = Date()
+            drawProgress(0, force: true)
+        } else if useWithResponse {
+            confirmedOffset = offset
+            drawProgress(confirmedOffset, force: confirmedOffset >= payload.count)
         }
 
         if useWithResponse {
@@ -836,6 +990,7 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
 
         if burst > 0 {
             debug("Progress: \(offset)/\(payload.count) B")
+            drawProgress(offset, force: offset >= payload.count)
             resetTimeout(stage: "sending data (\(offset)/\(payload.count) B)")
         }
 
@@ -861,6 +1016,14 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
         resetTimeout(stage: "waiting for EOF acknowledgment")
         peripheral.writeValue(Data("EOF".utf8), for: ctrlChar, type: .withResponse)
     }
+}
+
+func formatSendSummary(bytes: Int, mode: String, elapsed: TimeInterval?) -> String {
+    if let elapsed = elapsed, elapsed >= 0.2 {
+        let speed = Int(Double(bytes) / elapsed)
+        return "Sent \(formatBytes(bytes)) (\(mode)) in \(String(format: "%.1fs", elapsed)) (\(formatBytes(speed))/s)"
+    }
+    return "Sent \(bytes) B (\(mode))"
 }
 
 final class PeerController: @unchecked Sendable {
@@ -945,8 +1108,8 @@ final class PeerController: @unchecked Sendable {
                 config: config,
                 mode: payload.mode,
                 payload: payload.data,
-                onSuccess: { [weak self] bytes, mode in
-                    self?.receiver.log("Sent \(bytes) B (\(mode))")
+                onSuccess: { [weak self] bytes, mode, elapsed in
+                    self?.receiver.log(formatSendSummary(bytes: bytes, mode: mode, elapsed: elapsed))
                     self?.activeSender = nil
                 },
                 onFailure: { [weak self] err in
@@ -977,8 +1140,8 @@ case .send:
             config: config,
             mode: payload.mode,
             payload: payload.data,
-            onSuccess: { bytes, mode in
-                print("Sent \(bytes) B (\(mode))")
+            onSuccess: { bytes, mode, elapsed in
+                print(formatSendSummary(bytes: bytes, mode: mode, elapsed: elapsed))
                 exit(0)
             },
             onFailure: { err in
