@@ -343,6 +343,21 @@ final class Sender: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @u
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if let nsErr = error as NSError?,
+           nsErr.domain == CBErrorDomain,
+           nsErr.code == CBError.Code.peerRemovedPairingInformation.rawValue {
+            timeoutWorkItem?.cancel()
+            fputs("""
+            Failed to connect: Peer removed pairing information (CBError 14).
+            macOS has stale Bluetooth pairing/bonding keys for the other Mac.
+            Fix:
+              1. On BOTH Macs, open System Settings -> Bluetooth.
+              2. If the other Mac (or "MacDrop") is listed, click (i) -> "Forget This Device".
+              3. Toggle Bluetooth Off and back On on both Macs (or run: sudo pkill bluetoothd).
+            \n
+            """, stderr)
+            exit(1)
+        }
         retryOrFail(reason: "Failed to connect: \(error?.localizedDescription ?? "unknown error")")
     }
 
